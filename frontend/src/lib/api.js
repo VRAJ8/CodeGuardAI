@@ -10,7 +10,24 @@ export const DEV_LOGIN = process.env.REACT_APP_DEV_LOGIN === "true";
 // Sign-in is a full-page trip through the API: it sends the visitor to GitHub, checks the answer, sets the session
 // cookie and lands them on /dashboard (or back on / with ?auth_error=… when something went wrong).
 export const GITHUB_LOGIN = `${API}/auth/github/login`;
-export const signInWithGitHub = () => { window.location.href = GITHUB_LOGIN; };
+
+const BROWSER_SCAN_HINT = "Browser scan works without an account.";
+
+/** Leave for GitHub only when sign-in can work: an unreachable or unconfigured API is explained in place instead. */
+export async function signInWithGitHub() {
+  const id = toast.loading("Opening GitHub…");
+  try {
+    const { data } = await axios.get(`${API}/health`, { timeout: 15000 });
+    if (data?.sign_in?.github === false) {
+      toast.error("Sign-in isn't available yet", { id, description: `GitHub sign-in isn't set up on this server yet. ${BROWSER_SCAN_HINT}`, duration: 10000 });
+      return;
+    }
+  } catch {
+    toast.error("Can't reach the CodeGuard API", { id, description: `It may be offline or still starting, so try again in a minute. ${BROWSER_SCAN_HINT}`, duration: 10000 });
+    return;
+  }
+  window.location.href = GITHUB_LOGIN;
+}
 
 axios.defaults.withCredentials = true;
 
