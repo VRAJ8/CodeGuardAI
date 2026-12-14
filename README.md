@@ -138,7 +138,9 @@ yarn install && yarn start
 ```
 
 ### Deploy the API for free (Vercel)
-The API runs as a Vercel serverless function on the free Hobby plan: Vercel serves the FastAPI `app` from `backend/server.py` as-is ([`backend/vercel.json`](backend/vercel.json) only sets the time limit and excludes tests). Import the repo in Vercel with **Root Directory `backend`**, and set `MONGO_URL` (or add the MongoDB Atlas integration from Vercel's Marketplace, which provisions a free cluster and sets `MONGODB_URI` for you; it takes precedence), `DB_NAME`, `CORS_ORIGINS` and optionally `GROQ_API_KEY`. On Vercel (`VERCEL=1`) or with `SCAN_INLINE=true`, a scan runs inside its request within `SCAN_INLINE_BUDGET` seconds (default 50), because serverless functions stop once they respond. Semgrep doesn't fit in a function, so cloud scans there run every other engine; the GitHub Action runs the full set. The site reaches the API through same-origin rewrites in [`frontend/public/_redirects`](frontend/public/_redirects) (`/api/*`, `/docs`), so the session cookie is first-party; leave `REACT_APP_BACKEND_URL` unset in Netlify.
+The API runs as a Vercel serverless function on the free Hobby plan: Vercel serves the FastAPI `app` from `backend/server.py` as-is ([`backend/vercel.json`](backend/vercel.json) only sets the time limit and excludes tests). Import the repo in Vercel with **Root Directory `backend`**, and set `MONGO_URL` (or add the MongoDB Atlas integration from Vercel's Marketplace, which provisions a free cluster and sets `MONGODB_URI` for you; it takes precedence), `DB_NAME`, `CORS_ORIGINS`, the three GitHub sign-in variables below, and optionally `GROQ_API_KEY`. On Vercel (`VERCEL=1`) or with `SCAN_INLINE=true`, a scan runs inside its request within `SCAN_INLINE_BUDGET` seconds (default 50), because serverless functions stop once they respond. Semgrep doesn't fit in a function, so cloud scans there run every other engine; the GitHub Action runs the full set. The site reaches the API through same-origin rewrites in [`frontend/public/_redirects`](frontend/public/_redirects) (`/api/*`, `/docs`), so the session cookie is first-party; leave `REACT_APP_BACKEND_URL` unset in Netlify.
+
+**Sign in with GitHub.** Create an OAuth App under GitHub → Settings → Developer settings → OAuth Apps with homepage `https://codevigil.netlify.app` and callback URL `https://codevigil.netlify.app/api/auth/github/callback`, then set `GITHUB_CLIENT_ID`, `GITHUB_CLIENT_SECRET` and `PUBLIC_URL=https://codevigil.netlify.app` on the API and redeploy. The API asks only for `read:user user:email`, checks a single-use `state` against a cookie to stop forged sign-ins, reads the profile once and drops the GitHub token, so it never holds access to anyone's repositories. `GET /api/health` reports `sign_in.github: true` once it's set up; until then the sign-in buttons explain that it isn't, and browser scans work without an account. Locally, the compose stack serves the site and API on different ports, so use Dev login there.
 
 ### Tests & lint
 ```bash
@@ -153,8 +155,10 @@ The suite covers every scanner, CVSS math checked against FIRST.org reference ve
 | Variable | Purpose |
 |---|---|
 | `MONGO_URL`, `DB_NAME` | MongoDB connection |
-| `GROQ_API_KEY` | Enables AI triage (`EMERGENT_LLM_KEY` still accepted); `AI_MODEL`, `AI_BASE_URL` to swap models/providers |
+| `GROQ_API_KEY` | Enables AI triage; `AI_MODEL`, `AI_BASE_URL` to swap models/providers |
 | `GITHUB_TOKEN` | Raises the GitHub API limit from 60/h; allows private repos the token can read |
+| `GITHUB_CLIENT_ID`, `GITHUB_CLIENT_SECRET` | The OAuth App behind "Sign in with GitHub" |
+| `PUBLIC_URL` | The site visitors use (it must forward `/api/*` to the API). GitHub returns to `{PUBLIC_URL}/api/auth/github/callback`; defaults to the request's own origin |
 | `CORS_ORIGINS` | Comma-separated frontend origins allowed to call the API with the session cookie (default: `localhost:3000` and `codevigil.netlify.app`). `*` is ignored, since it would let any site read signed-in users' data |
 | `ALLOW_DEV_LOGIN` | Passwordless local login. **Never enable in production** |
 | `CODEGUARD_MAX_FILES` | Max files per scan (default 400) |

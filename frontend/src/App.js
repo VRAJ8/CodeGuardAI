@@ -1,8 +1,7 @@
-import { useEffect, useState, useRef } from "react";
-import { BrowserRouter, Routes, Route, Navigate, useNavigate, useLocation } from "react-router-dom";
+import { useEffect, useState } from "react";
+import { BrowserRouter, Routes, Route, Navigate, useLocation } from "react-router-dom";
 import axios from "axios";
 import { Toaster } from "@/components/ui/sonner";
-import { toast } from "sonner";
 import { API } from "@/lib/api";
 
 import Landing from "./pages/Landing";
@@ -20,42 +19,6 @@ const FullscreenSpinner = ({ label }) => (
     </div>
   </div>
 );
-
-// No HTTP response at all means the browser never reached the API (offline, still waking, wrong URL).
-const signInError = (err) => {
-  const detail = err.response?.data?.detail;
-  if (!err.response) return "Can't reach the CodeGuard API. The server may be offline or still starting, so try again in a minute.";
-  return typeof detail === "string" ? detail.slice(0, 200) : `The API answered with HTTP ${err.response.status}.`;
-};
-
-// REMINDER: DO NOT HARDCODE THE URL, OR ADD ANY FALLBACKS OR REDIRECT URLS, THIS BREAKS THE AUTH
-const AuthCallback = () => {
-  const navigate = useNavigate();
-  const location = useLocation();
-  const hasProcessed = useRef(false);
-
-  useEffect(() => {
-    if (hasProcessed.current) return;
-    hasProcessed.current = true;
-    const match = location.hash.match(/session_id=([^&]+)/);
-    if (!match) {
-      navigate("/", { replace: true });
-      return;
-    }
-    axios
-      .post(`${API}/auth/session`, { session_id: match[1] })
-      .then((res) => {
-        toast.success(`Welcome, ${res.data.name?.split(" ")[0] || "dev"} 👋`);
-        navigate("/dashboard", { state: { user: res.data }, replace: true });
-      })
-      .catch((err) => {
-        toast.error("Sign-in failed", { description: signInError(err), duration: 10000 });
-        navigate("/", { replace: true });
-      });
-  }, [location, navigate]);
-
-  return <FullscreenSpinner label="Authenticating…" />;
-};
 
 const ProtectedRoute = ({ children }) => {
   const location = useLocation();
@@ -75,9 +38,6 @@ const ProtectedRoute = ({ children }) => {
 };
 
 function AppRouter() {
-  const location = useLocation();
-  if (location.hash?.includes("session_id=")) return <AuthCallback />;
-
   return (
     <Routes>
       <Route path="/" element={<Landing />} />

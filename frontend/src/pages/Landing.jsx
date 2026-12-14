@@ -7,7 +7,7 @@ import {
 } from "lucide-react";
 import { Logo } from "@/components/AppShell";
 import { SeverityBadge } from "@/components/viz";
-import { API, DEV_LOGIN } from "@/lib/api";
+import { API, DEV_LOGIN, signInWithGitHub } from "@/lib/api";
 
 const FEATURES = [
   { icon: ShieldCheck, title: "Multi-engine SAST", body: "Bandit's Python AST checks, Semgrep taint-tracking rules and a cross-language rule pack, deduped into one list.", tag: "Bandit · Semgrep", bg: "bg-yel" },
@@ -60,11 +60,17 @@ export default function Landing() {
     return () => { done = true; clearTimeout(reveal); };
   }, [navigate]);
 
-  // REMINDER: DO NOT HARDCODE THE URL, OR ADD ANY FALLBACKS OR REDIRECT URLS, THIS BREAKS THE AUTH
-  const handleLogin = () => {
-    const redirectUrl = window.location.origin + "/dashboard";
-    window.location.href = `https://auth.emergentagent.com/?redirect=${encodeURIComponent(redirectUrl)}`;
-  };
+  // A failed GitHub sign-in comes back as /?auth_error=…: say what happened once, then tidy the address bar.
+  // The toast waits a tick because <Toaster> mounts after this page and drops toasts sent before it listens.
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    const error = params.get("auth_error");
+    if (!error) return;
+    setTimeout(() => toast.error("Sign-in failed", { description: error.slice(0, 200), duration: 10000 }), 0);
+    params.delete("auth_error");
+    const rest = params.toString();
+    window.history.replaceState(null, "", window.location.pathname + (rest ? `?${rest}` : "") + window.location.hash);
+  }, []);
 
   const devLogin = async () => {
     try {
@@ -85,10 +91,12 @@ export default function Landing() {
         <div className="max-w-6xl mx-auto px-4 md:px-6 h-16 flex items-center justify-between">
           <Logo />
           <div className="flex items-center gap-2">
-            <a className="btn-ghost btn-sm hidden sm:inline-flex" href="https://github.com/VRAJ8/CodeGuardAI" target="_blank" rel="noreferrer"><Github className="w-4 h-4" strokeWidth={2.5} /> GitHub</a>
+            <a className="btn-ghost btn-sm hidden sm:inline-flex" href="https://github.com/VRAJ8/CodeGuardAI" target="_blank" rel="noreferrer"><Github className="w-4 h-4" strokeWidth={2.5} /> Source</a>
             {DEV_LOGIN && <button className="btn-secondary btn-sm" onClick={devLogin}>Dev login</button>}
             <button className="btn-secondary btn-sm hidden sm:inline-flex" onClick={() => navigate("/scan")}>Browser scan</button>
-            <button className="btn-dark btn-sm" onClick={handleLogin} data-testid="login-btn">Get started</button>
+            <button className="btn-dark btn-sm" onClick={signInWithGitHub} data-testid="login-btn">
+              <Github className="w-4 h-4" strokeWidth={2.5} /><span className="sm:hidden">Sign in</span><span className="hidden sm:inline">Sign in with GitHub</span>
+            </button>
           </div>
         </div>
         {apiDown && (
@@ -118,7 +126,7 @@ export default function Landing() {
             </p>
             <div className="mt-9 flex flex-wrap gap-3 fade-up d-3">
               <button className="btn-primary h-14 px-7 text-lg" onClick={() => navigate("/scan")}>Scan in your browser <ArrowRight className="w-5 h-5" strokeWidth={3} /></button>
-              <button className="btn-dark h-14 px-6 text-lg" onClick={handleLogin}>Cloud scan</button>
+              <button className="btn-dark h-14 px-6 text-lg" onClick={signInWithGitHub}><Github className="w-5 h-5" strokeWidth={2.5} /> Cloud scan</button>
               <a className="btn-secondary h-14 px-6 text-lg" href="https://github.com/VRAJ8/CodeGuardAI" target="_blank" rel="noreferrer"><Star className="w-5 h-5" strokeWidth={2.5} /> Star it</a>
             </div>
           </div>
@@ -225,8 +233,8 @@ export default function Landing() {
           <span className="absolute top-6 left-6 sticker bg-pink -rotate-12 hidden md:inline-flex">free 💸</span>
           <span className="absolute bottom-8 right-8 sticker bg-snow rotate-6 hidden md:inline-flex">~20s scans ⚡</span>
           <h2 className="font-display text-5xl md:text-7xl font-extrabold leading-[0.9]">what's your<br />repo's grade?</h2>
-          <p className="mt-5 text-lg font-medium">No credit card. No config. Just paste a GitHub URL.</p>
-          <button className="btn-dark h-14 px-8 mt-9 text-lg" onClick={handleLogin}>Find out <ArrowRight className="w-5 h-5" strokeWidth={3} /></button>
+          <p className="mt-5 text-lg font-medium">No credit card. No config. Sign in with GitHub and paste a repo URL.</p>
+          <button className="btn-dark h-14 px-8 mt-9 text-lg" onClick={signInWithGitHub}>Find out <ArrowRight className="w-5 h-5" strokeWidth={3} /></button>
         </div>
       </section>
 

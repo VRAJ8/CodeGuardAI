@@ -9,17 +9,19 @@ import asyncio
 import logging
 import os
 import re
+import secrets
 import uuid
 from collections import Counter
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import List, Optional
+from urllib.parse import urlencode
 
 import httpx
 from dotenv import load_dotenv
 from fastapi import APIRouter, BackgroundTasks, Depends, FastAPI, File, HTTPException, Request, Response, UploadFile
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, RedirectResponse
 from motor.motor_asyncio import AsyncIOMotorClient
 from pydantic import BaseModel
 from pymongo.errors import ConfigurationError, OperationFailure, PyMongoError, ServerSelectionTimeoutError
@@ -96,6 +98,12 @@ async def expire_stale_scans(user_id: Optional[str] = None) -> int:
         "status": "failed", "error": STALE_SCAN_ERROR, "progress": {"stage": "Failed", "pct": 100}}})
     return result.modified_count
 ALLOW_DEV_LOGIN = os.environ.get("ALLOW_DEV_LOGIN", "").lower() == "true"
+# Sign in with GitHub: an OAuth App's credentials, plus the address visitors use. On the live site that is the
+# Netlify origin, which proxies /api/*, so the OAuth App's callback URL is {PUBLIC_URL}/api/auth/github/callback
+# and the session cookie stays first-party.
+GITHUB_CLIENT_ID = env_value("GITHUB_CLIENT_ID")
+GITHUB_CLIENT_SECRET = env_value("GITHUB_CLIENT_SECRET")
+PUBLIC_URL = (env_value("PUBLIC_URL") or "").rstrip("/")
 # Serverless hosts (Vercel sets VERCEL=1) stop a function once its response is sent, so a background task would never
 # finish there: scans run inside the request instead, within a budget below the host's time limit. Clients poll the
 # same document either way.
@@ -167,15 +175,24 @@ async def get_current_user(request: Request) -> User:
     return User(**user)
 
 
-async def _start_session(response: Response, email: str, name: str, picture: Optional[str], token: str) -> dict:
-    existing = await db.users.find_one({"email": email}, {"_id": 0})
+async def _start_session(response: Response, email: str, name: str, picture: Optional[str], token: str,
+                         github_id: Optional[int] = None, github_login: Optional[str] = None) -> dict:
+    """Find or create the user, store a 7-day session and set its cookie on `response`.
+
+    GitHub users are matched on their numeric GitHub id first (logins and emails can change), then on email, so
+    an account from before GitHub sign-in keeps its scan history."""
+    existing = await db.users.find_one({"github_id": github_id}, {"_id": 0}) if github_id is not None else None
+    if existing is None:
+        existing = await db.users.find_one({"email": email}, {"_id": 0})
+    profile = {"email": email, "name": name, "picture": picture}
+    if github_id is not None:
+        profile.update(github_id=github_id, github_login=github_login)
     if existing:
         user_id = existing["user_id"]
-        await db.users.update_one({"user_id": user_id}, {"$set": {"name": name, "picture": picture}})
+        await db.users.update_one({"user_id": user_id}, {"$set": profile})
     else:
         user_id = f"user_{uuid.uuid4().hex[:12]}"
-        await db.users.insert_one({"user_id": user_id, "email": email, "name": name, "picture": picture,
-                                   "created_at": now_iso()})
+        await db.users.insert_one({"user_id": user_id, **profile, "created_at": now_iso()})
     await db.user_sessions.insert_one({
         "user_id": user_id, "session_token": token, "created_at": now_iso(),
         "expires_at": (datetime.now(timezone.utc) + timedelta(days=7)).isoformat(),
@@ -185,31 +202,104 @@ async def _start_session(response: Response, email: str, name: str, picture: Opt
     return await db.users.find_one({"user_id": user_id}, {"_id": 0})
 
 
-@auth_router.post("/session")
-async def create_session(request: Request, response: Response):
-    """Exchange an Emergent OAuth session_id for a session token."""
-    session_id = (await request.json()).get("session_id")
-    if not session_id:
-        raise HTTPException(400, "session_id required")
+GITHUB_STATE_COOKIE = "github_oauth_state"
+GITHUB_COOKIE_PATH = "/api/auth/github"
+GITHUB_CALLBACK_PATH = "/api/auth/github/callback"
+GITHUB_NOT_CONFIGURED = "GitHub sign-in isn't set up on this server yet. Browser scan works without an account."
+
+
+def github_configured() -> bool:
+    return bool(GITHUB_CLIENT_ID and GITHUB_CLIENT_SECRET)
+
+
+def site_url(request: Request) -> str:
+    """The origin visitors use: PUBLIC_URL when set, else this request's own (forwarded) origin."""
+    if PUBLIC_URL:
+        return PUBLIC_URL
+    proto = request.headers.get("x-forwarded-proto") or request.url.scheme
+    host = request.headers.get("x-forwarded-host") or request.headers.get("host") or request.url.netloc
+    return f"{proto}://{host}"
+
+
+def back_to_site(request: Request, path: str = "/", error: Optional[str] = None) -> RedirectResponse:
+    """Send the browser back to the frontend; a failure travels as ?auth_error= for the landing page to show."""
+    url = site_url(request) + path + (f"?{urlencode({'auth_error': error})}" if error else "")
+    response = RedirectResponse(url, status_code=302)
+    response.delete_cookie(GITHUB_STATE_COOKIE, path=GITHUB_COOKIE_PATH)
+    return response
+
+
+@auth_router.get("/github/login")
+async def github_login(request: Request):
+    """Start "Sign in with GitHub". A random state, also kept in a 10-minute cookie, ties GitHub's answer to
+    this browser, so another site can't finish a sign-in on the visitor's behalf (OAuth CSRF)."""
+    if not github_configured():
+        return back_to_site(request, error=GITHUB_NOT_CONFIGURED)
+    state = secrets.token_urlsafe(24)
+    query = urlencode({"client_id": GITHUB_CLIENT_ID, "redirect_uri": site_url(request) + GITHUB_CALLBACK_PATH,
+                       "scope": "read:user user:email", "state": state})
+    response = RedirectResponse(f"https://github.com/login/oauth/authorize?{query}", status_code=302)
+    response.set_cookie(GITHUB_STATE_COOKIE, state, max_age=600, httponly=True, secure=True, samesite="lax",
+                        path=GITHUB_COOKIE_PATH)
+    return response
+
+
+def _primary_email(emails) -> Optional[str]:
+    """The primary verified address from GET /user/emails, else any verified one."""
+    if not isinstance(emails, list):
+        return None
+    verified = [e for e in emails if isinstance(e, dict) and e.get("verified") and e.get("email")]
+    primary = next((e for e in verified if e.get("primary")), verified[0] if verified else None)
+    return primary["email"] if primary else None
+
+
+@auth_router.get("/github/callback")
+async def github_callback(request: Request, code: str = "", state: str = "", error: str = ""):
+    """GitHub sends the visitor back here. Check the state, trade the one-time code for an access token, read
+    the profile, and start a CodeGuard session. The GitHub token is used for those reads and never stored."""
+    if error:  # e.g. access_denied: the visitor pressed Cancel on GitHub
+        return back_to_site(request, error="GitHub sign-in was cancelled.")
+    if not github_configured():
+        return back_to_site(request, error=GITHUB_NOT_CONFIGURED)
+    expected = request.cookies.get(GITHUB_STATE_COOKIE)
+    if not (code and state and expected and secrets.compare_digest(state, expected)):
+        return back_to_site(request, error="That sign-in link expired or was opened in another browser. "
+                                           "Please sign in again.")
     try:
         async with httpx.AsyncClient(timeout=15) as http:
-            resp = await http.get("https://demobackend.emergentagent.com/auth/v1/env/oauth/session-data",
-                                  headers={"X-Session-ID": session_id})
+            token_resp = await http.post(
+                "https://github.com/login/oauth/access_token", headers={"Accept": "application/json"},
+                data={"client_id": GITHUB_CLIENT_ID, "client_secret": GITHUB_CLIENT_SECRET, "code": code,
+                      "redirect_uri": site_url(request) + GITHUB_CALLBACK_PATH})
+            token = token_resp.json().get("access_token") if token_resp.status_code == 200 else None
+            if not token:
+                log.warning("GitHub refused the code exchange: HTTP %s", token_resp.status_code)
+                return back_to_site(request, error="GitHub didn't accept the sign-in. Please try again.")
+            gh = {"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json"}
+            profile_resp = await http.get("https://api.github.com/user", headers=gh)
+            profile = profile_resp.json() if profile_resp.status_code == 200 else {}
+            email = profile.get("email") if isinstance(profile, dict) else None
+            if isinstance(profile, dict) and profile and not email:  # private email: use the primary verified one
+                emails_resp = await http.get("https://api.github.com/user/emails", headers=gh)
+                email = _primary_email(emails_resp.json()) if emails_resp.status_code == 200 else None
     except httpx.HTTPError as e:
-        log.warning("sign-in provider unreachable: %s", e.__class__.__name__)
-        raise HTTPException(502, "The sign-in provider is unreachable. Try again in a minute.") from None
-    if resp.status_code != 200:
-        log.warning("sign-in provider rejected the session: HTTP %s", resp.status_code)
-        raise HTTPException(401, "Your sign-in session expired or was rejected. Please sign in again.")
-    try:
-        data = resp.json()
+        log.warning("GitHub unreachable during sign-in: %s", e.__class__.__name__)
+        return back_to_site(request, error="GitHub is unreachable right now. Try again in a minute.")
     except ValueError:
-        data = None
-    if not isinstance(data, dict) or not data.get("email") or not data.get("session_token"):
-        log.warning("sign-in provider returned an incomplete profile")
-        raise HTTPException(502, "The sign-in provider returned an incomplete profile. Please try again.")
-    return await _start_session(response, data["email"], data.get("name") or data["email"], data.get("picture"),
-                                data["session_token"])
+        return back_to_site(request, error="GitHub sent an unexpected answer. Please try again.")
+    if not isinstance(profile, dict) or not profile.get("id") or not profile.get("login"):
+        log.warning("GitHub profile read failed: HTTP %s", profile_resp.status_code)
+        return back_to_site(request, error="Couldn't read your GitHub profile. Please try again.")
+    login = profile["login"]
+    response = back_to_site(request, "/dashboard")
+    try:
+        await _start_session(response, email or f"{profile['id']}+{login}@users.noreply.github.com",
+                             profile.get("name") or login, profile.get("avatar_url"), secrets.token_urlsafe(32),
+                             github_id=profile["id"], github_login=login)
+    except PyMongoError as e:
+        log.error("database error during sign-in: %s", e.__class__.__name__)
+        return back_to_site(request, error="The database is unavailable right now. Try again in a minute.")
+    return response
 
 
 @auth_router.post("/dev-login")
@@ -652,6 +742,7 @@ async def health():
     return {
         "status": "healthy" if problem is None else "degraded", "version": __version__,
         "database": problem is None, "database_error": problem, "config_errors": CONFIG_ERRORS,
+        "sign_in": {"github": github_configured()},
         "engines": {"patterns": True, "secrets": True, "radon": True, "osv": True,
                     "bandit": bandit_available(), "semgrep": semgrep_available(), "ai": ai_enabled()},
     }

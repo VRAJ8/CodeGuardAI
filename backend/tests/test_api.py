@@ -253,44 +253,154 @@ def test_delete(api):
     assert api.get(f"/api/analysis/{aid}").status_code == 404
 
 
-# ---- sign-in exchange and CORS --------------------------------------------------------------------
+# ---- sign in with GitHub ---------------------------------------------------------------------------
 
 FRONTEND = "https://codevigil.netlify.app"
+ADA = {"id": 1815, "login": "ada", "name": "Ada Lovelace", "email": "ada@example.com", "avatar_url": "https://a/ada.png"}
 
 
-def fake_provider(monkeypatch, status=200, body=None, error=None):
+@pytest.fixture
+def github(monkeypatch):
+    """GitHub configured, and its OAuth and REST endpoints faked. Tests adjust `fake` to script failures."""
+    monkeypatch.setattr(server, "GITHUB_CLIENT_ID", "client-id")
+    monkeypatch.setattr(server, "GITHUB_CLIENT_SECRET", "client-secret")
+    monkeypatch.setattr(server, "PUBLIC_URL", FRONTEND)
     import httpx
+    fake = {"token": (200, {"access_token": "gho_test"}), "user": (200, dict(ADA)),
+            "emails": (200, [{"email": "ada@private.dev", "primary": True, "verified": True}]), "error": None, "seen": []}
+
+    async def post(self, url, **kw):
+        fake["seen"].append(("POST", url, kw.get("data")))
+        if fake["error"]:
+            raise fake["error"]
+        return httpx.Response(*fake["token"][:1], json=fake["token"][1])
 
     async def get(self, url, **kw):
-        if error:
-            raise error
-        return httpx.Response(status, json=body if body is not None else {
-            "email": "ada@example.com", "name": "Ada", "picture": None, "session_token": "provider-token"})
+        fake["seen"].append(("GET", url, kw.get("headers")))
+        status, body = fake["emails"] if url.endswith("/user/emails") else fake["user"]
+        return httpx.Response(status, json=body)
+    monkeypatch.setattr(httpx.AsyncClient, "post", post)
     monkeypatch.setattr(httpx.AsyncClient, "get", get)
+    return fake
 
 
-def exchange(c):
-    return c.post("/api/auth/session", json={"session_id": "sid"}, headers={"Origin": FRONTEND})
+def start(c):
+    """Click "Sign in with GitHub": returns the state GitHub would echo back."""
+    r = c.get("/api/auth/github/login", follow_redirects=False)
+    assert r.status_code == 302
+    return dict(__import__("urllib.parse", fromlist=["x"]).parse_qsl(r.headers["location"].split("?", 1)[1]))
 
 
-def test_session_exchange_signs_in_and_is_readable_by_the_frontend(api, monkeypatch):
-    fake_provider(monkeypatch)
-    r = exchange(api)
-    assert r.status_code == 200 and r.json()["email"] == "ada@example.com"
-    assert r.headers["access-control-allow-origin"] == FRONTEND
-    assert api.get("/api/auth/me").json()["name"] == "Ada"
+def finish(c, state, code="one-time-code"):
+    return c.get(f"/api/auth/github/callback?code={code}&state={state}", follow_redirects=False)
 
 
-@pytest.mark.parametrize("kwargs,status,detail", [
-    ({"status": 401, "body": {"detail": "bad"}}, 401, "expired or was rejected"),
-    ({"body": {"name": "No Email"}}, 502, "incomplete profile"),
-    ({"error": __import__("httpx").ConnectTimeout("timed out")}, 502, "unreachable"),
+def auth_error(r):
+    from urllib.parse import parse_qs, urlparse
+    assert r.status_code == 302
+    return parse_qs(urlparse(r.headers["location"]).query).get("auth_error", [None])[0]
+
+
+def test_login_sends_the_visitor_to_github_with_a_state(api, github):
+    r = api.get("/api/auth/github/login", follow_redirects=False)
+    assert r.headers["location"].startswith("https://github.com/login/oauth/authorize?")
+    q = start(api)
+    assert q["client_id"] == "client-id" and q["scope"] == "read:user user:email"
+    assert q["redirect_uri"] == f"{FRONTEND}/api/auth/github/callback"
+    assert len(q["state"]) >= 32
+    cookie = r.headers["set-cookie"]
+    assert "github_oauth_state=" in cookie and "HttpOnly" in cookie and "Path=/api/auth/github" in cookie
+
+
+def test_callback_signs_in_and_lands_on_the_dashboard(api, github):
+    r = finish(api, start(api)["state"])
+    assert r.headers["location"] == f"{FRONTEND}/dashboard"
+    me = api.get("/api/auth/me").json()
+    assert me["name"] == "Ada Lovelace" and me["email"] == "ada@example.com" and me["picture"] == "https://a/ada.png"
+    # The code was exchanged with the app's secret, and the GitHub token was only used to read the profile.
+    assert ("POST", "https://github.com/login/oauth/access_token") == github["seen"][0][:2]
+    assert github["seen"][0][2]["client_secret"] == "client-secret"
+    user = api.portal.call(server.db.users.find_one, {"github_id": 1815})
+    assert user["github_login"] == "ada" and "gho_test" not in str(user)
+
+
+def test_private_email_uses_the_primary_verified_address(api, github):
+    github["user"] = (200, {**ADA, "email": None})
+    finish(api, start(api)["state"])
+    assert api.get("/api/auth/me").json()["email"] == "ada@private.dev"
+
+
+def test_returning_user_keeps_their_account_even_after_changing_email(api, github):
+    finish(api, start(api)["state"])
+    first = api.get("/api/auth/me").json()["user_id"]
+    github["user"] = (200, {**ADA, "email": "ada@new.dev"})
+    finish(api, start(api)["state"])
+    assert api.get("/api/auth/me").json()["user_id"] == first
+
+
+def test_existing_account_with_the_same_email_is_linked_not_duplicated(api, github):
+    api.portal.call(server.db.users.insert_one, {"user_id": "user_old", "email": "ada@example.com", "name": "Ada"})
+    finish(api, start(api)["state"])
+    assert api.get("/api/auth/me").json()["user_id"] == "user_old"
+
+
+@pytest.mark.parametrize("state", ["", "forged-state"])
+def test_callback_rejects_a_missing_or_forged_state(api, github, state):
+    start(api)
+    r = finish(api, state)
+    assert "expired or was opened in another browser" in auth_error(r)
+    assert api.get("/api/auth/me").status_code == 401
+    assert github["seen"] == []  # no code exchange without a matching state
+
+
+def test_state_is_single_use(api, github):
+    state = start(api)["state"]
+    finish(api, state)
+    api.post("/api/auth/logout")
+    assert "expired" in auth_error(finish(api, state))
+
+
+@pytest.mark.parametrize("script,message", [
+    ({"token": (200, {"error": "bad_verification_code"})}, "didn't accept"),
+    ({"user": (401, {"message": "Bad credentials"})}, "Couldn't read your GitHub profile"),
+    ({"error": __import__("httpx").ConnectTimeout("timed out")}, "unreachable"),
 ])
-def test_session_exchange_failures_are_specific_and_browser_readable(api, monkeypatch, kwargs, status, detail):
-    fake_provider(monkeypatch, **kwargs)
-    r = exchange(api)
-    assert r.status_code == status and detail in r.json()["detail"]
-    assert r.headers["access-control-allow-origin"] == FRONTEND  # the UI can show the reason, not a CORS error
+def test_github_failures_come_back_as_readable_messages(api, github, script, message):
+    github.update(script)
+    r = finish(api, start(api)["state"])
+    assert r.headers["location"].startswith(f"{FRONTEND}/?auth_error=")
+    assert message in auth_error(r)
+    assert api.get("/api/auth/me").status_code == 401
+
+
+def test_cancel_on_github_is_reported(api, github):
+    start(api)
+    r = api.get("/api/auth/github/callback?error=access_denied", follow_redirects=False)
+    assert auth_error(r) == "GitHub sign-in was cancelled."
+
+
+def test_unconfigured_server_explains_instead_of_breaking(api, monkeypatch):
+    monkeypatch.setattr(server, "GITHUB_CLIENT_ID", "")
+    monkeypatch.setattr(server, "PUBLIC_URL", FRONTEND)
+    r = api.get("/api/auth/github/login", follow_redirects=False)
+    assert "isn't set up on this server yet" in auth_error(r)
+    assert api.get("/api/health").json()["sign_in"] == {"github": False}
+
+
+def test_without_public_url_the_request_origin_is_used(api, github, monkeypatch):
+    monkeypatch.setattr(server, "PUBLIC_URL", "")
+    q = start(api)
+    assert q["redirect_uri"] == "https://testserver/api/auth/github/callback"
+
+
+def test_database_outage_during_sign_in_is_explained(api, github, monkeypatch):
+    from pymongo.errors import ServerSelectionTimeoutError
+
+    async def down(*a, **kw):
+        raise ServerSelectionTimeoutError("cluster paused")
+    monkeypatch.setattr(type(server.db.users), "find_one", down)
+    r = finish(api, start(api)["state"])
+    assert "database is unavailable" in auth_error(r)
 
 
 def test_database_outage_is_a_readable_503(api, monkeypatch):
@@ -298,16 +408,14 @@ def test_database_outage_is_a_readable_503(api, monkeypatch):
 
     async def down(*a, **kw):
         raise ServerSelectionTimeoutError("cluster paused")
-    fake_provider(monkeypatch)
     # mongomock hands out a fresh wrapper per attribute access, so patch the classes
     monkeypatch.setattr(type(server.db.users), "find_one", down)
     monkeypatch.setattr(type(server.db), "command", down)
-    r = exchange(api)
+    r = api.post("/api/auth/dev-login", headers={"Origin": FRONTEND})
     assert r.status_code == 503 and "database" in r.json()["detail"].lower()
     assert r.headers["access-control-allow-origin"] == FRONTEND
     body = api.get("/api/health").json()
     assert body["database"] is False and body["status"] == "degraded"
-
 
 def test_health_reports_database(api):
     body = api.get("/api/health").json()

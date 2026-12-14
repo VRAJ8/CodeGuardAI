@@ -3,7 +3,7 @@ import { NavLink, useNavigate } from "react-router-dom";
 import axios from "axios";
 import { toast } from "sonner";
 import { LayoutGrid, History, Plus, LogOut, Github, ShieldCheck, Menu, X, BookOpen, ScanSearch } from "lucide-react";
-import { API } from "@/lib/api";
+import { API, signInWithGitHub } from "@/lib/api";
 import { SCANNERS } from "@/lib/theme";
 
 export function Logo({ className = "" }) {
@@ -102,7 +102,7 @@ export default function AppShell({ children, title, actions }) {
           <BookOpen className="w-4 h-4" /> API docs
         </a>
         {signedOut ? (
-          <button onClick={() => navigate("/")} className="btn-secondary w-full mt-3">Sign in for cloud scans</button>
+          <button onClick={signInWithGitHub} className="btn-secondary w-full mt-3"><Github className="w-4 h-4" strokeWidth={2.5} /> Sign in for cloud scans</button>
         ) : (
         <div className="flex items-center gap-3 p-2 mt-3 card-flat">
           {user?.picture ? (

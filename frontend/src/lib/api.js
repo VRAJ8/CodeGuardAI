@@ -7,6 +7,11 @@ export const BACKEND_URL = process.env.REACT_APP_BACKEND_URL || "";
 export const API = `${BACKEND_URL}/api`;
 export const DEV_LOGIN = process.env.REACT_APP_DEV_LOGIN === "true";
 
+// Sign-in is a full-page trip through the API: it sends the visitor to GitHub, checks the answer, sets the session
+// cookie and lands them on /dashboard (or back on / with ?auth_error=… when something went wrong).
+export const GITHUB_LOGIN = `${API}/auth/github/login`;
+export const signInWithGitHub = () => { window.location.href = GITHUB_LOGIN; };
+
 axios.defaults.withCredentials = true;
 
 export const timeAgo = (iso) => {
