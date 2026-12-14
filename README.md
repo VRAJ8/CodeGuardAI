@@ -2,9 +2,25 @@
 
 **A DevSecOps scanner that grades your repo A–F.** It runs SAST, secret detection, dependency CVE checks and code-health analysis in one pass, maps every finding to CWE and the OWASP Top 10, and uses an LLM to write patches for what it finds.
 
-**Live demo:** [codevigil.netlify.app](https://codevigil.netlify.app) · **API docs:** `/docs` on the backend
+**Live demo:** [codevigil.netlify.app](https://codevigil.netlify.app) · **Try it without signing up:** [codevigil.netlify.app/scan](https://codevigil.netlify.app/scan) · **API docs:** `/docs` on the backend
 
 [![CI](https://github.com/VRAJ8/CodeGuardAI/actions/workflows/ci.yml/badge.svg)](https://github.com/VRAJ8/CodeGuardAI/actions/workflows/ci.yml)
+![Python 3.12](https://img.shields.io/badge/Python-3.12-3776AB?logo=python&logoColor=white)
+![FastAPI](https://img.shields.io/badge/FastAPI-009688?logo=fastapi&logoColor=white)
+![React](https://img.shields.io/badge/React-18-61DAFB?logo=react&logoColor=black)
+![GitHub Action](https://img.shields.io/badge/GitHub_Action-available-2088FF?logo=githubactions&logoColor=white)
+![SARIF · CycloneDX](https://img.shields.io/badge/SARIF_·_CycloneDX-exports-6E40C9)
+[![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
+
+[![CodeGuard AI: a DevSecOps scanner that grades your repo A–F](docs/media/cover.webp)](https://codevigil.netlify.app)
+
+| Every finding mapped to CWE and the OWASP Top 10 | One grade, A to F |
+| --- | --- |
+| ![Ten findings deduplicated across engines, each tagged with CWE and OWASP category](docs/media/findings.webp) | ![An F grade with 3 critical, 5 high, 1 medium and 1 low finding](docs/media/grade.webp) |
+| **AI writes the patch** | **Plugs into CI** |
+| ![AI triage showing a SQL-injection fix as a diff](docs/media/ai-patch.webp) | ![GitHub Action config with SARIF, CycloneDX, PDF and badge outputs](docs/media/ci.webp) |
+
+▶ **[Watch the 40-second walkthrough](docs/media/demo.mp4)**
 
 ---
 
@@ -145,3 +161,6 @@ The suite covers every scanner, CVSS math checked against FIRST.org reference ve
 
 ## Tech stack
 **Backend:** Python 3.12, FastAPI, Motor/MongoDB, Pydantic v2, Bandit, Semgrep, Radon, httpx · **Frontend:** React 18, Tailwind, Recharts, Radix UI, jsPDF · **DevOps:** Docker, Compose, GitHub Actions, SARIF, CycloneDX
+
+## License
+[MIT](LICENSE)
